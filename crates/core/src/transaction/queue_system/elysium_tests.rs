@@ -18,6 +18,7 @@ pub(in crate::transaction::queue_system) struct SimulationBudget {
     inner_native_value: U256,
     fee_sensitive: bool,
     final_reply: Option<Value>,
+    posting_prices: Option<String>,
     gas_quote: u64,
     estimate_fee_floor: u64,
     estimate_error: Option<&'static str>,
@@ -54,6 +55,7 @@ impl Fixture {
             inner_native_value: U256::ZERO,
             fee_sensitive: false,
             final_reply: None,
+            posting_prices: None,
             gas_quote: 1,
             estimate_fee_floor: 0,
             estimate_error: None,
@@ -254,7 +256,15 @@ async fn rpc(
             "transactions": [], "uncles": []
             }})
         }
-        "eth_call" => json!({ "result": format!("0x{parent_fee:064x}{}", "0".repeat(320)) }),
+        "eth_call" => {
+            let prices = budget
+                .lock()
+                .await
+                .posting_prices
+                .clone()
+                .unwrap_or_else(|| format!("0x{parent_fee:064x}{}", "0".repeat(320)));
+            json!({ "result": prices })
+        }
         "eth_simulateV1" if request["params"][0]["validation"] == true => {
             json!({ "error": { "code": -32000, "message": "nonce too high: latest sender nonce is zero" } })
         }
@@ -425,6 +435,71 @@ async fn elysium_estimation_fails_closed_without_consuming_a_queue_nonce() {
         .await
         .iter()
         .any(|request| request["method"] == "eth_simulateV1"));
+}
+
+fn posting_prices(per_byte: u128, base: u64) -> String {
+    format!(
+        "0x{:064x}{per_byte:064x}{:064x}{base:064x}{:064x}{base:064x}",
+        140 * per_byte,
+        20_000 * base,
+        0
+    )
+}
+
+#[tokio::test]
+async fn elysium_prices_the_full_authorized_envelope_and_rechecks_cached_gas() {
+    let mut fixture = Fixture::new(99901, success(), 0).await;
+    // The fees and calldata size observed on Elysium at block 0x1f72270.
+    let TypedTransaction::Eip7702(tx) = &mut fixture.transaction else { unreachable!() };
+    tx.input = Bytes::from(vec![0xab; 4612]);
+    tx.max_fee_per_gas = 600_000_000;
+    {
+        let mut budget = fixture.budget.lock().await;
+        budget.estimate_fee_floor = 500_000_000;
+        budget.balance = U256::from(1_000_000_000_000_000u64);
+        budget.posting_prices = Some(posting_prices(4_504_320, 500_000_000));
+        budget.final_reply = Some(json!({ "result": [{ "calls": [{
+            "status":"0x1", "gasUsed":"0x13881", "maxUsedGas":"0x186a1"
+        }] }] }));
+    }
+    let gas = fixture.queue.estimate_gas(&fixture.transaction, false, None).await.unwrap();
+    // Each bound covers at least the calldata and still rounds to under 50 gas.
+    assert!((120_100..120_120).contains(&gas.into_inner()));
+    let unbuffered = fixture.queue.estimate_gas(&fixture.transaction, true, None).await.unwrap();
+    assert_eq!(gas, unbuffered * 12 / 10);
+    fixture.budget.lock().await.posting_prices = Some(posting_prices(5_000_000_000, 500_000_000));
+    assert!(fixture
+        .queue
+        .evm_provider
+        .validate_estimated_gas(&fixture.transaction, &fixture.queue.relayer.address, gas)
+        .await
+        .is_err());
+    let requests = fixture.requests.lock().await;
+    assert!(!requests.iter().any(|r| matches!(
+        r["method"].as_str(),
+        Some("eth_estimateGas" | "eth_sendRawTransaction")
+    )));
+    for request in
+        requests.iter().filter(|r| r["method"] == "eth_call" || r["method"] == "eth_simulateV1")
+    {
+        assert_eq!(request["params"][1], "0x1");
+    }
+}
+
+#[tokio::test]
+async fn elysium_invalid_prices_and_unaffordable_posting_fail_before_signing() {
+    let fixture = Fixture::new(99901, success(), 0).await;
+    for prices in [
+        posting_prices(1, 101),
+        posting_prices(u128::MAX / 140, 100),
+        posting_prices(10_000_000, 100),
+        format!("0x{}", "f".repeat(384)),
+        "0x01".into(),
+    ] {
+        fixture.budget.lock().await.posting_prices = Some(prices);
+        assert!(fixture.queue.estimate_gas(&fixture.transaction, false, None).await.is_err());
+    }
+    assert_eq!(fixture.queue.nonce_manager.get_current_nonce().await.into_inner(), 1);
 }
 
 #[tokio::test]

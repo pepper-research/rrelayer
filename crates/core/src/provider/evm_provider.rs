@@ -53,6 +53,37 @@ use tracing::{info, warn};
 
 pub type RelayerProvider = Box<dyn Provider<AnyNetwork> + Send + Sync>;
 
+// ArbGasInfo.getPricesInWei quotes one compressed byte and a reference
+// transaction of 140 such bytes. They are two views of the same price.
+fn elysium_posting_gas(
+    prices: &str,
+    base_fee: Option<u64>,
+    transaction: &TypedTransaction,
+) -> Option<u64> {
+    let words = prices.strip_prefix("0x")?;
+    if words.len() != 384 || !words.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let word = |index: usize| u128::from_str_radix(&words[index * 64..(index + 1) * 64], 16).ok();
+    let per_byte = word(1)?;
+    if word(0)? != per_byte.checked_mul(140)? {
+        return None;
+    }
+    if per_byte == 0 {
+        return Some(0);
+    }
+    let base = u128::from(base_fee.filter(|fee| *fee > 0)?);
+    if word(5)? != base {
+        return None;
+    }
+    // The signing payload includes access lists and 7702 authorizations.
+    // Allow 96 bytes for r/s, parity, nonce/gas and RLP length growth,
+    // then use Nitro arbcompress.compressedBufferSizeFor as an upper bound.
+    let size = transaction.payload_len_for_signature() as u128 + 96;
+    let bytes = size + (size >> 10) * 8 + 64;
+    u64::try_from(per_byte.checked_mul(bytes)?.div_ceil(base)).ok()
+}
+
 fn gas_estimation_request(
     chain_id: &ChainId,
     transaction: &TypedTransaction,
@@ -706,8 +737,7 @@ impl EvmProvider {
             return Err(invalid("Invalid Elysium simulation chain or gas limit"));
         }
 
-        // Nitro's simulator reports compute gas. Reject a pricing change
-        // before treating that result as the complete transaction estimate.
+        // Pin the poster price and simulation to the same block and provider.
         let prices: String = client
             .client()
             .request(
@@ -721,13 +751,8 @@ impl EvmProvider {
                 ),
             )
             .await?;
-        if prices.len() != 386
-            || !prices.starts_with("0x")
-            || !prices[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
-            || prices[2..130].bytes().any(|byte| byte != b'0')
-        {
-            return Err(invalid("Elysium parent fee prices are enabled or invalid"));
-        }
+        let posting = elysium_posting_gas(&prices, block.header.base_fee_per_gas, transaction)
+            .ok_or_else(|| invalid("Invalid Elysium parent fee prices"))?;
 
         let validation_limit = final_gas.map(|gas| gas.into_inner());
         let call_gas = match validation_limit {
@@ -799,7 +824,16 @@ impl EvmProvider {
         if used == 0 || maximum < used || maximum > call_gas {
             return Err(invalid("Elysium simulator returned inconsistent execution gas"));
         }
-        Ok(GasLimit::new(maximum as u128))
+        // The zero-fee pass omits posting. The priced pass may include gas
+        // for Nitro's synthetic transaction, whose encoding is not the signed
+        // envelope. Leave room for both even on unbuffered no-ops. Reprice
+        // the signed envelope on every validation, including cached limits.
+        let required = u128::from(maximum)
+            + u128::from(posting) * if validation_limit.is_some() { 1 } else { 2 };
+        if required > u128::from(call_gas) {
+            return Err(invalid("Elysium execution and posting exceed the gas budget"));
+        }
+        Ok(GasLimit::new(required))
     }
 
     pub async fn calculate_gas_price(&self) -> Result<GasEstimatorResult, GasEstimatorError> {
