@@ -1,6 +1,6 @@
 use super::limit_base::limit_base_config;
 use crate::gas::{FallbackGasFeeEstimator, BLOB_GAS_PER_BLOB};
-use crate::provider::layer_extensions::RpcLoggingLayer;
+use crate::provider::layer_extensions::RpcTransport;
 use crate::relayer::Relayer;
 use crate::wallet::{
     AwsKmsWalletManager, CompositeWalletManager, FireblocksWalletManager, ImportKeyResult,
@@ -37,7 +37,6 @@ use alloy::{
     signers::local::LocalSignerError,
     transports::{
         http::{reqwest::Error as ReqwestError, Client, Http},
-        layers::RetryBackoffLayer,
         RpcError, TransportErrorKind,
     },
 };
@@ -215,18 +214,16 @@ pub enum RetryClientError {
 
 pub async fn create_retry_client(rpc_url: &str) -> Result<Arc<RelayerProvider>, RetryClientError> {
     let rpc_url = Url::parse(rpc_url).map_err(|e| {
-        RetryClientError::HttpProviderCantBeCreated(rpc_url.to_string(), e.to_string())
+        RetryClientError::HttpProviderCantBeCreated("configured RPC".into(), e.to_string())
     })?;
 
-    let client_with_auth = Client::builder().timeout(Duration::from_secs(15)).build()?;
-
-    let logging_layer = RpcLoggingLayer::new(rpc_url.to_string());
-    let http = Http::with_client(client_with_auth, rpc_url);
-    let retry_layer = RetryBackoffLayer::new(5000, 1000, 660);
-    let rpc_client =
-        RpcClient::builder().layer(retry_layer).layer(logging_layer).transport(http, false);
-    let provider =
-        ProviderBuilder::new().network::<AnyNetwork>().connect_client(rpc_client.clone());
+    let client = Client::builder()
+        .redirect(alloy::transports::http::reqwest::redirect::Policy::none())
+        .retry(alloy::transports::http::reqwest::retry::never())
+        .build()?;
+    let transport = RpcTransport::new(Http::with_client(client, rpc_url));
+    let rpc_client = RpcClient::new(transport, false);
+    let provider = ProviderBuilder::new().network::<AnyNetwork>().connect_client(rpc_client);
 
     Ok(Arc::new(Box::new(provider)))
 }
@@ -378,7 +375,7 @@ impl EvmProvider {
         let provider =
             create_retry_client(&network_setup_config.provider_urls[0]).await.map_err(|e| {
                 EvmProviderNewError::HttpProviderCantBeCreated(
-                    network_setup_config.provider_urls[0].clone(),
+                    network_setup_config.name.clone(),
                     e.to_string(),
                 )
             })?;
@@ -390,7 +387,10 @@ impl EvmProvider {
         let mut providers: Vec<Arc<RelayerProvider>> = vec![provider.clone()];
         for url in network_setup_config.provider_urls.iter().skip(1) {
             providers.push(create_retry_client(url).await.map_err(|e| {
-                EvmProviderNewError::HttpProviderCantBeCreated(url.clone(), e.to_string())
+                EvmProviderNewError::HttpProviderCantBeCreated(
+                    network_setup_config.name.clone(),
+                    e.to_string(),
+                )
             })?);
         }
 
@@ -607,7 +607,7 @@ impl EvmProvider {
         // Returning the error makes the queue re-send the payload at a new nonce, putting it
         // on-chain twice.
         if let Ok(Some(_)) = provider.get_transaction_by_hash(tx_hash.into_alloy_hash()).await {
-            warn!("rrelayer_send_already_known hash={} provider_error=\"{}\"", tx_hash, error);
+            warn!("rrelayer_send_already_known hash={}", tx_hash);
             return Ok(tx_hash);
         }
 
