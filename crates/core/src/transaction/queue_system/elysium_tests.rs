@@ -21,6 +21,7 @@ pub(in crate::transaction::queue_system) struct SimulationBudget {
     posting_prices: Option<String>,
     gas_quote: u64,
     estimate_fee_floor: u64,
+    pub(in crate::transaction::queue_system) estimate_reverts: VecDeque<Value>,
     estimate_error: Option<&'static str>,
     pub(in crate::transaction::queue_system) receipts: HashMap<String, Value>,
 }
@@ -58,6 +59,7 @@ impl Fixture {
             posting_prices: None,
             gas_quote: 1,
             estimate_fee_floor: 0,
+            estimate_reverts: VecDeque::new(),
             estimate_error: None,
             receipts: HashMap::new(),
         }));
@@ -225,8 +227,10 @@ async fn rpc(
         }
         "eth_getBalance" => json!({ "result": format!("0x{:x}", budget.lock().await.balance) }),
         "eth_estimateGas" => {
-            let budget = budget.lock().await;
-            if let Some(message) = budget.estimate_error {
+            let mut budget = budget.lock().await;
+            if let Some(error) = budget.estimate_reverts.pop_front() {
+                json!({ "error": error })
+            } else if let Some(message) = budget.estimate_error {
                 json!({ "error": { "code": -32000, "message": message } })
             } else if budget.estimate_fee_floor > 0
                 && quantity(&request["params"][0]["maxFeePerGas"])
