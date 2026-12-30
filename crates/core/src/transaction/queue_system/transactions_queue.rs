@@ -166,6 +166,70 @@ impl TransactionsQueue {
             .await
     }
 
+    pub(super) async fn funded_robinhood_wrap(
+        &self,
+        tx: &Transaction,
+        error: &RpcError<TransportErrorKind>,
+    ) -> bool {
+        use super::log_summary::CallReverted;
+        use alloy::primitives::{address, U256};
+        use alloy::sol_types::{SolCall, SolError};
+        alloy::sol! {
+            function selfExecute((address,uint256,bytes)[] calls);
+            function execute((string,bytes,uint256,uint256,(bytes32,uint256,(address,uint256,bytes)[])[]) intent);
+        }
+
+        if self.chain_id().u64() != 4663
+            || tx.from != tx.to
+            || tx.from != self.relay_address()
+            || !tx.value.is_zero()
+            || tx.external_id.as_deref() != Some(&tx.id.to_string())
+            || tx.status != TransactionStatus::PENDING
+            || tx.known_transaction_hash.is_some()
+            || tx.sent_at.is_some()
+            || tx.is_noop
+            || tx.is_blob_transaction()
+        {
+            return false;
+        }
+        let Some(outer) = error
+            .as_error_resp()
+            .filter(|e| e.code == 3)
+            .and_then(|e| e.as_decoded_error::<CallReverted>())
+        else {
+            return false;
+        };
+        let Ok(wrap) = CallReverted::abi_decode(&outer.innerError) else { return false };
+        // Match the single helper.execute in this exact solver.selfExecute, not
+        // a revert string or a wrap inside some unrelated multi-call.
+        if outer.account != tx.from.into_address()
+            || !outer.value.is_zero()
+            || outer.target != wrap.account
+            || wrap.target != address!("0Bd7D308f8E1639FAb988df18A8011f41EAcAD73")
+            || wrap.value.is_zero()
+            || wrap.callData.as_ref() != hex!("d0e30db0")
+            || !wrap.innerError.is_empty()
+        {
+            return false;
+        }
+        let Ok(execute) = executeCall::abi_decode_validate(&outer.callData) else { return false };
+        let (_, _, _, expiry, batches) = execute.intent;
+        let Some((_, chain, calls)) = batches.first() else { return false };
+        let expected = selfExecuteCall { calls: vec![(outer.target, U256::ZERO, outer.callData)] };
+        if *chain != U256::from(4663)
+            || calls.first() != Some(&(wrap.target, wrap.value, wrap.callData))
+            || tx.data != TransactionData::from(expected.abi_encode())
+            || expiry <= U256::from(Utc::now().timestamp() as u64 + 3)
+        {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        self.evm_provider
+            .get_balance(&wrap.account.into())
+            .await
+            .is_ok_and(|balance| balance >= wrap.value)
+    }
+
     pub(super) fn is_ordinary_ethereum(&self, transaction: &Transaction) -> bool {
         self.chain_id().u64() == 1
             && !self.is_legacy_transactions()

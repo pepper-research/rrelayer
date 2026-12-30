@@ -427,6 +427,29 @@ impl TransactionsQueues {
     ) -> Result<(GasLimit, GasPriceResult), AddTransactionError> {
         let estimated =
             Self::estimate_and_validate_gas(queue, transaction, &gas_price, blob_gas_price).await;
+        // An estimate immediately after funding can observe a stale helper
+        // balance. Recheck once under the admission lock, before any signature.
+        if let Err(AddTransactionError::TransactionEstimateGasError(_, error)) = &estimated {
+            let refresh = async {
+                if queue.funded_robinhood_wrap(transaction, error).await {
+                    return Some(
+                        Self::estimate_and_validate_gas(
+                            queue,
+                            transaction,
+                            &gas_price,
+                            blob_gas_price,
+                        )
+                        .await,
+                    );
+                }
+                None
+            };
+            if let Ok(Some(result)) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), refresh).await
+            {
+                return result.map(|limit| (limit, gas_price));
+            }
+        }
         // Only the exact pre-signing Ethereum base-fee race is refreshable.
         // Preserve all normal simulation, gas-limit and affordability checks.
         if queue.is_ordinary_ethereum(transaction)
@@ -1279,6 +1302,116 @@ mod admission_fee_tests {
     use super::*;
     use crate::gas::{GasPrice, MaxFee, MaxPriorityFee};
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn robinhood_wrap_rechecks_funded_admission_once_before_signing() {
+        use super::super::log_summary::CallReverted;
+        use alloy::primitives::{address, Bytes, U256};
+        use alloy::sol_types::{SolError, SolValue};
+        use serde_json::json;
+
+        let helper = address!("3333333333333333333333333333333333333333");
+        let weth = address!("0Bd7D308f8E1639FAb988df18A8011f41EAcAD73");
+        let value = U256::from(636_327_864_903_470_u64);
+        let deposit = Bytes::from_static(&[0xd0, 0xe3, 0x0d, 0xb0]);
+        for (case, chain, attempts, passes) in [
+            ("fresh", 4663, 2, true),
+            ("persistent", 4663, 2, false),
+            ("insufficient", 4663, 1, false),
+            ("nonempty", 4663, 1, false),
+            ("different contract", 4663, 1, false),
+            ("different calldata", 4663, 1, false),
+            ("other chain", 8453, 1, false),
+            ("expired", 4663, 1, false),
+            ("previous send", 4663, 1, false),
+            ("mismatched envelope", 4663, 1, false),
+        ] {
+            let mut fixture = Fixture::new(chain, Value::Null, 0).await;
+            let mut tx = fixture.queue.get_next_inmempool_transaction().await.unwrap();
+            tx.status = TransactionStatus::PENDING;
+            tx.known_transaction_hash = None;
+            tx.sent_at = (case == "previous send").then(Utc::now);
+            tx.gas_limit = None;
+            tx.external_id = Some(tx.id.to_string());
+            let mut execute = vec![0x0b, 0xb2, 0x77, 0x23];
+            let expiry = if case == "expired" {
+                U256::ZERO
+            } else {
+                U256::from(Utc::now().timestamp() as u64 + 60)
+            };
+            execute.extend(
+                (
+                    "ecdsa".to_string(),
+                    Bytes::from(vec![1; 65]),
+                    U256::ZERO,
+                    expiry,
+                    vec![(
+                        alloy::primitives::B256::ZERO,
+                        U256::from(chain),
+                        vec![(weth, value, deposit.clone())],
+                    )],
+                )
+                    .abi_encode(),
+            );
+            let execute = Bytes::from(execute);
+            let mut data = vec![0x81, 0xda, 0x69, 0xef];
+            data.extend(vec![(helper, U256::ZERO, execute.clone())].abi_encode());
+            if case == "mismatched envelope" {
+                data[0] = 0;
+            }
+            tx.data = TransactionData::from(data);
+            let wrap = CallReverted {
+                account: helper,
+                target: if case == "different contract" { helper } else { weth },
+                value,
+                callData: if case == "different calldata" { Bytes::new() } else { deposit.clone() },
+                innerError: if case == "nonempty" {
+                    Bytes::from_static(&[1])
+                } else {
+                    Bytes::new()
+                },
+            };
+            let outer = CallReverted {
+                account: tx.from.into_address(),
+                target: helper,
+                value: U256::ZERO,
+                callData: execute,
+                innerError: wrap.abi_encode().into(),
+            };
+            let revert = json!({"code":3,"message":"execution reverted","data":alloy::hex::encode_prefixed(outer.abi_encode())});
+            {
+                let mut budget = fixture.budget.lock().await;
+                if case != "insufficient" {
+                    budget.balance = value;
+                }
+                budget.estimate_reverts.push_back(revert.clone());
+                if case == "persistent" {
+                    budget.estimate_reverts.push_back(revert);
+                }
+            }
+            let fee = GasPriceResult {
+                max_fee: MaxFee::new(100),
+                max_priority_fee: MaxPriorityFee::new(1),
+                min_wait_time_estimate: None,
+                max_wait_time_estimate: None,
+            };
+            let result =
+                TransactionsQueues::estimate_admission_gas(&mut fixture.queue, &tx, fee, None)
+                    .await;
+            let requests = fixture.requests.lock().await;
+            let estimates: Vec<_> =
+                requests.iter().filter(|r| r["method"] == "eth_estimateGas").collect();
+            assert_eq!(estimates.len(), attempts, "{case}");
+            assert_eq!(result.is_ok(), passes, "{case}");
+            if attempts == 2 {
+                assert_eq!(estimates[0]["params"], estimates[1]["params"]);
+            }
+            assert!(requests.iter().all(|r| matches!(
+                r["method"].as_str(),
+                Some("eth_estimateGas" | "eth_getBalance" | "eth_getBlockByNumber")
+            )));
+        }
+    }
 
     #[tokio::test]
     async fn ordinary_ethereum_admission_refreshes_only_a_stale_fee_within_its_cap() {
